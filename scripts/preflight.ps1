@@ -253,7 +253,8 @@ try {
   if ($JudgingStart -ge $JudgingEnd -or $SubmissionDeadline -ge $JudgingEnd) {
     Stop-Preflight "Canonical deadline ordering is invalid."
   }
-  if ([DateTimeOffset]::Now -gt $SubmissionDeadline) {
+  $DeadlinePassed = [DateTimeOffset]::Now -gt $SubmissionDeadline
+  if ($DeadlinePassed -and $ModeKey -ne "ci") {
     Stop-Preflight "The canonical submission deadline has passed."
   }
 
@@ -265,7 +266,8 @@ try {
   if ($AgeHours -lt -1) {
     Stop-Preflight "Canonical audit window is unexpectedly in the future."
   }
-  if ($AgeHours -gt [double]$FreshnessProperty.Value) {
+  # After the deadline the contract is a historical record, so CI no longer requires a fresh audit.
+  if (-not $DeadlinePassed -and $AgeHours -gt [double]$FreshnessProperty.Value) {
     Stop-Preflight "Canonical contract is stale for '$ModeKey' mode ($([math]::Round($AgeHours, 1)) hours old)."
   }
 

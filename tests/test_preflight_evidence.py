@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -16,7 +16,12 @@ PWSH = shutil.which("pwsh")
 ANSI_CONTROL_SEQUENCE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
-def _fixture_repo(tmp_path: Path, first_artifact_id: str | None = None) -> Path:
+def _fixture_repo(
+    tmp_path: Path,
+    first_artifact_id: str | None = None,
+    submission_offset: timedelta = timedelta(days=1),
+    audit_age: timedelta = timedelta(0),
+) -> Path:
     repo = tmp_path / "repo"
     submission = repo / "submission"
     submission.mkdir(parents=True)
@@ -30,9 +35,13 @@ def _fixture_repo(tmp_path: Path, first_artifact_id: str | None = None) -> Path:
 
     contract_path = submission / "hackathon-contract.json"
     contract = json.loads(contract_path.read_text(encoding="utf-8"))
-    fixture_now = datetime.now(timezone.utc).isoformat()
-    contract["snapshot"]["audit_window"]["start"] = fixture_now
-    contract["snapshot"]["audit_window"]["end"] = fixture_now
+    now = datetime.now(timezone.utc)
+    contract["deadlines"]["submission"]["utc"] = (now + submission_offset).isoformat()
+    contract["deadlines"]["judging"]["start_utc"] = (now + submission_offset + timedelta(days=1)).isoformat()
+    contract["deadlines"]["judging"]["end_utc"] = (now + submission_offset + timedelta(days=2)).isoformat()
+    audit_time = (now - audit_age).isoformat()
+    contract["snapshot"]["audit_window"]["start"] = audit_time
+    contract["snapshot"]["audit_window"]["end"] = audit_time
     for source_item in contract["sources"]:
         relative = source_item.get("content_path")
         if not relative:
@@ -243,8 +252,7 @@ def test_submit_rejects_not_applicable_for_mandatory_file_evidence(tmp_path: Pat
     assert "Only conditional artifacts may be marked not_applicable" in _output(result)
 
 
-def test_ci_still_allows_explicitly_pending_external_evidence(tmp_path: Path) -> None:
-    repo = _fixture_repo(tmp_path)
+def _commit_fixture(repo: Path) -> None:
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Preflight Test"], check=True)
     subprocess.run(
@@ -254,8 +262,42 @@ def test_ci_still_allows_explicitly_pending_external_evidence(tmp_path: Path) ->
     subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-qm", "fixture"], check=True)
 
+
+def test_ci_still_allows_explicitly_pending_external_evidence(tmp_path: Path) -> None:
+    repo = _fixture_repo(tmp_path)
+    _commit_fixture(repo)
+
     result = _run(repo, "ci")
 
     assert result.returncode == 0, _output(result)
     assert "PREFLIGHT_STATUS: PASS (ci)" in _output(result)
     assert "External evidence is explicitly pending" in _output(result)
+
+
+def test_ci_passes_after_submission_deadline_with_old_audit(tmp_path: Path) -> None:
+    repo = _fixture_repo(tmp_path, submission_offset=timedelta(days=-30), audit_age=timedelta(days=40))
+    _commit_fixture(repo)
+
+    result = _run(repo, "ci")
+
+    assert result.returncode == 0, _output(result)
+    assert "PREFLIGHT_STATUS: PASS (ci)" in _output(result)
+
+
+def test_ci_rejects_stale_audit_before_submission_deadline(tmp_path: Path) -> None:
+    repo = _fixture_repo(tmp_path, audit_age=timedelta(days=400))
+
+    result = _run(repo, "ci")
+
+    assert result.returncode != 0
+    assert "Canonical contract is stale" in _output(result)
+
+
+@pytest.mark.parametrize("mode", ("deploy", "submit"))
+def test_deploy_and_submit_still_reject_after_submission_deadline(tmp_path: Path, mode: str) -> None:
+    repo = _fixture_repo(tmp_path, submission_offset=timedelta(days=-30))
+
+    result = _run(repo, mode)
+
+    assert result.returncode != 0
+    assert "submission deadline has passed" in _output(result)
